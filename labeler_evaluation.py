@@ -4,7 +4,7 @@ Labeler Evaluation Tool
 -----------------------
 Compare specific columns across CSV files to evaluate labeler work quality.
 Identifies discrepancies between labelers or against a ground truth.
-how to run: python labeler_evaluation.py -d data/Nov_26 -o results.csv
+how to run: uv run python labeler_evaluation.py -d data/Nov_26 -o results.csv
 """
 
 import pandas as pd
@@ -60,18 +60,19 @@ def parse_llm_response(response_str):
     except:
         return np.nan
 
-def get_short_name(file_path: str) -> str:
-    """Extract a short labeler name from file path."""
-    stem = Path(file_path).stem
-    # Try to extract labeler name from "Annotation | Name - formatted_data" pattern
-    if '|' in stem:
-        parts = stem.split('|')
-        if len(parts) > 1:
-            name_part = parts[1].strip()
-            if '-' in name_part:
-                return name_part.split('-')[0].strip()
-            return name_part
-    return stem
+def get_labeler_names_from_columns(df: pd.DataFrame) -> List[str]:
+    """Extract labeler names from merged dataframe columns like step_{name}."""
+    # Columns to exclude from labeler detection
+    exclude_cols = ['step_goal', 'step_majority', 'step_disagreement', 'step_evaluator_response']
+    
+    labeler_names = []
+    for col in df.columns:
+        if col.startswith('step_') and col not in exclude_cols:
+            # Extract name from step_{name} pattern
+            name = col.replace('step_', '')
+            if '_binary' not in name:  # Skip binary columns
+                labeler_names.append(name)
+    return labeler_names
 
 
 def compare_evaluators(
@@ -87,33 +88,27 @@ def compare_evaluators(
     print("STARTING LABELER EVALUATION")
     print("="*80)
     
-    # Find all annotation files in the directory
-    annotation_files = list(Path(dir_path).glob("Annotation*.csv"))
-    
-    labeler_names = []
-    for file in annotation_files:
-        name = get_short_name(str(file))
-        labeler_names.append(name)
-    
-    print(f"Found {len(labeler_names)} labelers: {labeler_names}")
-
+    # Load merged annotations file
     df = pd.read_csv(os.path.join(dir_path, 'final_merged.csv'))
     print(f"Loaded final_merged.csv with {len(df)} rows")
     
+    # Extract labeler names from columns like step_{name}
+    labeler_names = get_labeler_names_from_columns(df)
+    print(f"Found {len(labeler_names)} labelers: {labeler_names}")
+    
     for labeler_name in labeler_names:
-        # Parse evaluations
-        labeler_lower = labeler_name.lower()
-        df[f'step_{labeler_lower}'] = df[f'step_goal_eval_{labeler_lower}'].apply(parse_eval_score)
-        df[f'overall_{labeler_lower}'] = df[f'overall_goal_eval_{labeler_lower}'].apply(parse_eval_score)
+        # Parse evaluations - columns are already named step_{name} and overall_{name}
+        df[f'step_{labeler_name}'] = df[f'step_{labeler_name}'].apply(parse_eval_score)
+        df[f'overall_{labeler_name}'] = df[f'overall_{labeler_name}'].apply(parse_eval_score)
 
         # Convert to binary (achieved/not achieved) for comparison
         # Considering 3-4 as "achieved" and 1-2 as "not achieved"
-        df[f'step_{labeler_lower}_binary'] = (df[f'step_{labeler_lower}'] >= 3).astype(float)
-        df[f'overall_{labeler_lower}_binary'] = (df[f'overall_{labeler_lower}'] >= 3).astype(float)
+        df[f'step_{labeler_name}_binary'] = (df[f'step_{labeler_name}'] >= 3).astype(float)
+        df[f'overall_{labeler_name}_binary'] = (df[f'overall_{labeler_name}'] >= 3).astype(float)
 
     # Calculate majority vote using dynamic labeler names
-    step_binary_cols = [f'step_{name.lower()}_binary' for name in labeler_names]
-    overall_binary_cols = [f'overall_{name.lower()}_binary' for name in labeler_names]
+    step_binary_cols = [f'step_{name}_binary' for name in labeler_names]
+    overall_binary_cols = [f'overall_{name}_binary' for name in labeler_names]
     
     df['step_majority'] = df[step_binary_cols].mean(axis=1).round()
     df['overall_majority'] = df[overall_binary_cols].mean(axis=1).round()
@@ -128,8 +123,8 @@ def compare_evaluators(
     
     print("\n--- STEP GOAL Evaluations ---")
     for l1, l2 in pairs:
-        col1 = f'step_{l1.lower()}_binary'
-        col2 = f'step_{l2.lower()}_binary'
+        col1 = f'step_{l1}_binary'
+        col2 = f'step_{l2}_binary'
         valid = df[[col1, col2]].dropna()
         if len(valid) > 0:
             kappa = cohen_kappa_score(valid[col1], valid[col2])
@@ -139,8 +134,8 @@ def compare_evaluators(
     
     print("\n--- OVERALL GOAL Evaluations ---")
     for l1, l2 in pairs:
-        col1 = f'overall_{l1.lower()}_binary'
-        col2 = f'overall_{l2.lower()}_binary'
+        col1 = f'overall_{l1}_binary'
+        col2 = f'overall_{l2}_binary'
         valid = df[[col1, col2]].dropna()
         if len(valid) > 0:
             kappa = cohen_kappa_score(valid[col1], valid[col2])
@@ -184,8 +179,8 @@ def evaluate_llm_predictions(y_true, y_pred):
     }
 def find_disagreements(df, labeler_names: List[str]):
     """Find disagreements between labelers"""
-    step_cols = ['step_majority'] + [f'step_{name.lower()}_binary' for name in labeler_names]
-    overall_cols = ['overall_majority'] + [f'overall_{name.lower()}_binary' for name in labeler_names]
+    step_cols = ['step_majority'] + [f'step_{name}_binary' for name in labeler_names]
+    overall_cols = ['overall_majority'] + [f'overall_{name}_binary' for name in labeler_names]
     
     df['step_disagreement'] = df[step_cols].std(axis=1)
     df['overall_disagreement'] = df[overall_cols].std(axis=1)
@@ -227,7 +222,7 @@ def generate_recommendations(df, labeler_names: List[str], kappa_scores: Dict[st
         recommendations.append("⚠️  Low agreement on overall goals. Review success criteria definitions with labelers.")
 
     # Check for outlier labelers
-    step_means = [df[f'step_{l.lower()}_binary'].mean() for l in labeler_names]
+    step_means = [df[f'step_{l}_binary'].mean() for l in labeler_names]
     if len(step_means) > 1 and (max(step_means) - min(step_means) > 0.3):
         recommendations.append("⚠️  Significant labeler bias detected. Consider calibration sessions.")
 
@@ -294,10 +289,10 @@ def generate_report(
     
     pairs = list(combinations(labeler_names, 2))
     for i, (l1, l2) in enumerate(pairs):
-        col1_step = f'step_{l1.lower()}_binary'
-        col2_step = f'step_{l2.lower()}_binary'
-        col1_overall = f'overall_{l1.lower()}_binary'
-        col2_overall = f'overall_{l2.lower()}_binary'
+        col1_step = f'step_{l1}_binary'
+        col2_step = f'step_{l2}_binary'
+        col1_overall = f'overall_{l1}_binary'
+        col2_overall = f'overall_{l2}_binary'
         
         valid_step = df[[col1_step, col2_step]].dropna()
         valid_overall = df[[col1_overall, col2_overall]].dropna()
@@ -330,55 +325,99 @@ def generate_report(
     report_lines.append("|---------|---------------------|------------------------|")
     
     for labeler in labeler_names:
-        step_mean = df[f'step_{labeler.lower()}_binary'].mean() * 100
-        overall_mean = df[f'overall_{labeler.lower()}_binary'].mean() * 100
+        step_mean = df[f'step_{labeler}_binary'].mean() * 100
+        overall_mean = df[f'overall_{labeler}_binary'].mean() * 100
         report_lines.append(f"| {labeler} | {step_mean:.1f}% | {overall_mean:.1f}% |")
     
-    # LLM Performance
-    report_lines.append("\n## LLM Performance vs Human Labels (Majority Vote)")
+    # Labeler Performance Comparison
+    report_lines.append("\n## Labeler Performance Comparison")
+    report_lines.append("\n### Agreement with Majority Vote")
+    report_lines.append("\n| Labeler | Step Agreement | Overall Agreement | Avg Kappa | Rank |")
+    report_lines.append("|---------|----------------|-------------------|-----------|------|")
     
-    if llm_step_performance:
-        report_lines.append("\n### Step Goal Evaluation")
-        report_lines.append(f"\n- **Accuracy:** {llm_step_performance['accuracy']:.3f}")
-        report_lines.append(f"- **Precision:** {llm_step_performance['precision']:.3f}")
-        report_lines.append(f"- **Recall:** {llm_step_performance['recall']:.3f}")
-        report_lines.append(f"- **F1 Score:** {llm_step_performance['f1']:.3f}")
-        report_lines.append(f"- **Samples:** {llm_step_performance['n_samples']}")
+    labeler_performance = []
+    for labeler in labeler_names:
+        # Agreement with majority
+        step_agree = (df[f'step_{labeler}_binary'] == df['step_majority']).mean() * 100
+        overall_agree = (df[f'overall_{labeler}_binary'] == df['overall_majority']).mean() * 100
+        
+        # Average kappa with other labelers
+        labeler_kappas = []
+        for other in labeler_names:
+            if other != labeler:
+                valid_step = df[[f'step_{labeler}_binary', f'step_{other}_binary']].dropna()
+                valid_overall = df[[f'overall_{labeler}_binary', f'overall_{other}_binary']].dropna()
+                if len(valid_step) > 0:
+                    k_step = cohen_kappa_score(valid_step[f'step_{labeler}_binary'], valid_step[f'step_{other}_binary'])
+                    labeler_kappas.append(k_step)
+                if len(valid_overall) > 0:
+                    k_overall = cohen_kappa_score(valid_overall[f'overall_{labeler}_binary'], valid_overall[f'overall_{other}_binary'])
+                    labeler_kappas.append(k_overall)
+        
+        avg_kappa = np.mean(labeler_kappas) if labeler_kappas else 0
+        avg_agreement = (step_agree + overall_agree) / 2
+        labeler_performance.append((labeler, step_agree, overall_agree, avg_kappa, avg_agreement))
     
-    if llm_overall_performance:
-        report_lines.append("\n### Overall Goal Evaluation")
-        report_lines.append(f"\n- **Accuracy:** {llm_overall_performance['accuracy']:.3f}")
-        report_lines.append(f"- **Precision:** {llm_overall_performance['precision']:.3f}")
-        report_lines.append(f"- **Recall:** {llm_overall_performance['recall']:.3f}")
-        report_lines.append(f"- **F1 Score:** {llm_overall_performance['f1']:.3f}")
-        report_lines.append(f"- **Samples:** {llm_overall_performance['n_samples']}")
+    # Sort by average agreement (descending) to rank
+    labeler_performance.sort(key=lambda x: x[4], reverse=True)
     
-    # llm performance by policy
-    report_lines.append("\n## LLM Performance by Policy")
-    report_lines.append("\n### Step Goal Evaluation")
-    report_lines.append("\n| Policy | Accuracy | Precision | Recall | F1 Score | Samples |")
-    report_lines.append("|--------|----------|-----------|--------|---------|---------|")
-    for policy in df['policy_name'].unique():
-        policy_df = df[df['policy_name'] == policy]
-        valid = policy_df[['step_majority', 'llm_step_achieved']].dropna()
-        if len(valid) > 0:
-            acc = accuracy_score(valid['step_majority'], valid['llm_step_achieved'])
-            prec = precision_score(valid['step_majority'], valid['llm_step_achieved'], zero_division=0)
-            rec = recall_score(valid['step_majority'], valid['llm_step_achieved'], zero_division=0)
-            f1 = f1_score(valid['step_majority'], valid['llm_step_achieved'], zero_division=0)
-            report_lines.append(f"| {policy[:50]} | {acc:.3f} | {prec:.3f} | {rec:.3f} | {f1:.3f} | {len(valid)} |")
-    report_lines.append("\n### Overall Goal Evaluation")
-    report_lines.append("\n| Policy | Accuracy | Precision | Recall | F1 Score | Samples |")
-    report_lines.append("|--------|----------|-----------|--------|---------|---------|")
-    for policy in df['policy_name'].unique():
-        policy_df = df[df['policy_name'] == policy]
-        valid = policy_df[['overall_majority', 'llm_overall_achieved']].dropna()
-        if len(valid) > 0:
-            acc = accuracy_score(valid['overall_majority'], valid['llm_overall_achieved'])
-            prec = precision_score(valid['overall_majority'], valid['llm_overall_achieved'], zero_division=0)
-            rec = recall_score(valid['overall_majority'], valid['llm_overall_achieved'], zero_division=0)
-            f1 = f1_score(valid['overall_majority'], valid['llm_overall_achieved'], zero_division=0)
-            report_lines.append(f"| {policy[:50]} | {acc:.3f} | {prec:.3f} | {rec:.3f} | {f1:.3f} | {len(valid)} |")
+    for rank, (labeler, step_agree, overall_agree, avg_kappa, _) in enumerate(labeler_performance, 1):
+        status = "⚠️" if rank == len(labeler_performance) else ""
+        report_lines.append(f"| {labeler} {status} | {step_agree:.1f}% | {overall_agree:.1f}% | {avg_kappa:.3f} | {rank} |")
+    
+    # Highlight worst performer
+    worst = labeler_performance[-1]
+    report_lines.append(f"\n**⚠️ Lowest performer: {worst[0]}** (Avg agreement: {worst[4]:.1f}%, Avg κ: {worst[3]:.3f})")
+    
+    # LLM Performance (only if LLM data exists)
+    has_llm_data = 'llm_step_achieved' in df.columns and 'llm_overall_achieved' in df.columns
+    
+    if has_llm_data or llm_step_performance or llm_overall_performance:
+        report_lines.append("\n## LLM Performance vs Human Labels (Majority Vote)")
+        
+        if llm_step_performance:
+            report_lines.append("\n### Step Goal Evaluation")
+            report_lines.append(f"\n- **Accuracy:** {llm_step_performance['accuracy']:.3f}")
+            report_lines.append(f"- **Precision:** {llm_step_performance['precision']:.3f}")
+            report_lines.append(f"- **Recall:** {llm_step_performance['recall']:.3f}")
+            report_lines.append(f"- **F1 Score:** {llm_step_performance['f1']:.3f}")
+            report_lines.append(f"- **Samples:** {llm_step_performance['n_samples']}")
+        
+        if llm_overall_performance:
+            report_lines.append("\n### Overall Goal Evaluation")
+            report_lines.append(f"\n- **Accuracy:** {llm_overall_performance['accuracy']:.3f}")
+            report_lines.append(f"- **Precision:** {llm_overall_performance['precision']:.3f}")
+            report_lines.append(f"- **Recall:** {llm_overall_performance['recall']:.3f}")
+            report_lines.append(f"- **F1 Score:** {llm_overall_performance['f1']:.3f}")
+            report_lines.append(f"- **Samples:** {llm_overall_performance['n_samples']}")
+        
+        # LLM performance by policy
+        if has_llm_data:
+            report_lines.append("\n## LLM Performance by Policy")
+            report_lines.append("\n### Step Goal Evaluation")
+            report_lines.append("\n| Policy | Accuracy | Precision | Recall | F1 Score | Samples |")
+            report_lines.append("|--------|----------|-----------|--------|---------|---------|")
+            for policy in df['policy_name'].unique():
+                policy_df = df[df['policy_name'] == policy]
+                valid = policy_df[['step_majority', 'llm_step_achieved']].dropna()
+                if len(valid) > 0:
+                    acc = accuracy_score(valid['step_majority'], valid['llm_step_achieved'])
+                    prec = precision_score(valid['step_majority'], valid['llm_step_achieved'], zero_division=0)
+                    rec = recall_score(valid['step_majority'], valid['llm_step_achieved'], zero_division=0)
+                    f1 = f1_score(valid['step_majority'], valid['llm_step_achieved'], zero_division=0)
+                    report_lines.append(f"| {policy[:50]} | {acc:.3f} | {prec:.3f} | {rec:.3f} | {f1:.3f} | {len(valid)} |")
+            report_lines.append("\n### Overall Goal Evaluation")
+            report_lines.append("\n| Policy | Accuracy | Precision | Recall | F1 Score | Samples |")
+            report_lines.append("|--------|----------|-----------|--------|---------|---------|")
+            for policy in df['policy_name'].unique():
+                policy_df = df[df['policy_name'] == policy]
+                valid = policy_df[['overall_majority', 'llm_overall_achieved']].dropna()
+                if len(valid) > 0:
+                    acc = accuracy_score(valid['overall_majority'], valid['llm_overall_achieved'])
+                    prec = precision_score(valid['overall_majority'], valid['llm_overall_achieved'], zero_division=0)
+                    rec = recall_score(valid['overall_majority'], valid['llm_overall_achieved'], zero_division=0)
+                    f1 = f1_score(valid['overall_majority'], valid['llm_overall_achieved'], zero_division=0)
+                    report_lines.append(f"| {policy[:50]} | {acc:.3f} | {prec:.3f} | {rec:.3f} | {f1:.3f} | {len(valid)} |")
     
     # Recommendations
     report_lines.append("\n## Recommendations")
@@ -389,7 +428,7 @@ def generate_report(
     if kappa_scores['avg_overall'] < 0.4:
         recommendations.append("- **Low overall goal agreement:** Review success criteria definitions with labelers.")
     
-    step_means = [df[f'step_{l.lower()}_binary'].mean() for l in labeler_names]
+    step_means = [df[f'step_{l}_binary'].mean() for l in labeler_names]
     if len(step_means) > 1 and (max(step_means) - min(step_means) > 0.3):
         recommendations.append("- **Labeler bias detected:** Consider calibration sessions to align labeler interpretations.")
     
@@ -443,7 +482,7 @@ def main():
     parser.add_argument(
         '-d', '--dir',
         default=os.getenv("CSV_INPUT_DIR", "./data") + "/Nov_26",
-        help='Directory containing annotation files and final_merged.csv'
+        help='Directory containing final_merged.csv with annotations and LLM responses'
     )
     
     parser.add_argument(
@@ -466,8 +505,12 @@ def main():
     # Step 1: Compare evaluators and get kappa scores
     print("Step 1: Comparing evaluators...")
     df, labeler_names, kappa_scores = compare_evaluators(args.dir)
-    df['llm_step_achieved'] = df['step_evaluator_response'].apply(parse_llm_response)
-    df['llm_overall_achieved'] = df['overall_evaluator_response'].apply(parse_llm_response)
+    
+    # Parse LLM responses if columns exist
+    if 'step_evaluator_response' in df.columns:
+        df['llm_step_achieved'] = df['step_evaluator_response'].apply(parse_llm_response)
+    if 'overall_evaluator_response' in df.columns:
+        df['llm_overall_achieved'] = df['overall_evaluator_response'].apply(parse_llm_response)
     # Step 2: Find disagreements
     print("Step 2: Finding disagreements...")
     print("\n" + "="*60)
@@ -486,11 +529,12 @@ def main():
         print("\nPolicies with most overall goal disagreements:")
         print(high_overall_disagreement['policy_name'].value_counts().head())
     
-    # Step 3: Analyze by policy (if llm_step_achieved column exists)
+    # Step 3: Analyze by policy (if llm columns exist)
     llm_step_performance = None
     llm_overall_performance = None
     
-    if 'llm_step_achieved' in df.columns:
+    has_llm_data = 'llm_step_achieved' in df.columns and 'llm_overall_achieved' in df.columns
+    if has_llm_data:
         print("Step 3: Analyzing llm performance against human labels")
         print("\n" + "="*60)
         print("📋 LLM PERFORMANCE AGAINST HUMAN LABELS")
@@ -520,13 +564,55 @@ def main():
         print("\n  --- Overall Goal ---")
         analyze_policy_specific(df, eval_type='overall')
 
-    # Step 5: Generate recommendations
-    print("\nStep 5: Generating recommendations...")
+    # Step 5: Labeler Performance Comparison
+    print("\nStep 5: Comparing labeler performance...")
+    print("\n" + "="*60)
+    print("📊 LABELER PERFORMANCE COMPARISON")
+    print("="*60)
+    print("\n  Agreement with Majority Vote:")
+    print(f"  {'Labeler':<12} {'Step %':<10} {'Overall %':<12} {'Avg κ':<10} {'Rank':<6}")
+    print("  " + "-"*50)
+    
+    labeler_performance = []
+    for labeler in labeler_names:
+        # Agreement with majority
+        step_agree = (df[f'step_{labeler}_binary'] == df['step_majority']).mean() * 100
+        overall_agree = (df[f'overall_{labeler}_binary'] == df['overall_majority']).mean() * 100
+        
+        # Average kappa with other labelers
+        labeler_kappas = []
+        for other in labeler_names:
+            if other != labeler:
+                valid_step = df[[f'step_{labeler}_binary', f'step_{other}_binary']].dropna()
+                valid_overall = df[[f'overall_{labeler}_binary', f'overall_{other}_binary']].dropna()
+                if len(valid_step) > 0:
+                    k_step = cohen_kappa_score(valid_step[f'step_{labeler}_binary'], valid_step[f'step_{other}_binary'])
+                    labeler_kappas.append(k_step)
+                if len(valid_overall) > 0:
+                    k_overall = cohen_kappa_score(valid_overall[f'overall_{labeler}_binary'], valid_overall[f'overall_{other}_binary'])
+                    labeler_kappas.append(k_overall)
+        
+        avg_kappa = np.mean(labeler_kappas) if labeler_kappas else 0
+        avg_agreement = (step_agree + overall_agree) / 2
+        labeler_performance.append((labeler, step_agree, overall_agree, avg_kappa, avg_agreement))
+    
+    # Sort by average agreement (descending) to rank
+    labeler_performance.sort(key=lambda x: x[4], reverse=True)
+    
+    for rank, (labeler, step_agree, overall_agree, avg_kappa, _) in enumerate(labeler_performance, 1):
+        status = "⚠️" if rank == len(labeler_performance) else "  "
+        print(f"  {status}{labeler:<10} {step_agree:<10.1f} {overall_agree:<12.1f} {avg_kappa:<10.3f} {rank}")
+    
+    worst = labeler_performance[-1]
+    print(f"\n  ⚠️  Lowest performer: {worst[0]} (Avg agreement: {worst[4]:.1f}%, Avg κ: {worst[3]:.3f})")
+    
+    # Step 6: Generate recommendations
+    print("\nStep 6: Generating recommendations...")
     generate_recommendations(df, labeler_names, kappa_scores)
     
-    # Step 6: Save results if output specified
+    # Step 7: Save results if output specified
     if args.output:
-        labelers_cols = [f'step_{name.lower()}' for name in labeler_names] + [f'overall_{name.lower()}' for name in labeler_names]
+        labelers_cols = [f'step_{name}' for name in labeler_names] + [f'overall_{name}' for name in labeler_names]
         df_export = df[['conversation_id', 'policy_name', 
                     *labelers_cols, 'llm_step_achieved', 'step_majority',
                     'llm_overall_achieved', 'overall_majority',
@@ -534,9 +620,9 @@ def main():
         df_export.to_csv(args.output, index=False)
         print(f"\n💾 Detailed CSV saved to: {args.output}")
     
-    # Step 7: Generate markdown report if requested
+    # Step 8: Generate markdown report if requested
     if args.report:
-        print("\nStep 6: Generating markdown report...")
+        print("\nStep 7: Generating markdown report...")
         generate_report(
             df=df,
             labeler_names=labeler_names,

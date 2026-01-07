@@ -1,6 +1,6 @@
 import pandas as pd
 import os
-
+#uv run python script.py
 # Define the data directory
 data_dir = "data/Nov_26"
 
@@ -51,12 +51,69 @@ df_merged = df_merged.merge(
     on='conversation_id',
     how='outer'
 )
+# Check for centific file and merge if exists
+centific_files = [f for f in os.listdir(data_dir) if 'centific' in f.lower() and f.endswith('.csv')]
+
+if centific_files:
+    centific_path = os.path.join(data_dir, centific_files[0])
+    print(f"\nFound centific file: {centific_files[0]}")
+    
+    df_centific = pd.read_csv(centific_path)
+    print(f"Centific shape: {df_centific.shape}")
+    
+    # Select only the columns we need
+    centific_cols = ['conversation_id']
+    if 'step_goal_achieved' in df_centific.columns:
+        centific_cols.append('step_goal_achieved')
+    if 'overall_goal_achieved' in df_centific.columns:
+        centific_cols.append('overall_goal_achieved')
+    
+    df_centific = df_centific[centific_cols]
+    
+    # Rename to match the format of merged df
+    rename_map = {
+        'step_goal_achieved': 'step_centific',
+        'overall_goal_achieved': 'overall_centific'
+    }
+    df_centific = df_centific.rename(columns=rename_map)
+    
+    # Merge with existing merged dataframe
+    df_merged = df_merged.merge(
+        df_centific,
+        on='conversation_id',
+        how='outer'
+    )
+    print(f"After centific merge shape: {df_merged.shape}")
+else:
+    print("\nNo centific file found in the data directory")
+
+# Add LLM columns from formatted_data.csv
+formatted_data_path = os.path.join(data_dir, "formatted_data.csv")
+if os.path.exists(formatted_data_path):
+    print(f"\nLoading LLM columns from formatted_data.csv")
+    df_formatted = pd.read_csv(formatted_data_path)
+    
+    # Select LLM-related columns
+    llm_cols = ['conversation_id', 'step_evaluator_response', 'overall_evaluator_response']
+    available_llm_cols = [col for col in llm_cols if col in df_formatted.columns]
+    
+    if len(available_llm_cols) > 1:  # Has conversation_id + at least one LLM column
+        df_llm = df_formatted[available_llm_cols].drop_duplicates(subset=['conversation_id'])
+        
+        df_merged = df_merged.merge(
+            df_llm,
+            on='conversation_id',
+            how='left'
+        )
+        print(f"Added LLM columns: {[c for c in available_llm_cols if c != 'conversation_id']}")
+else:
+    print("\nNo formatted_data.csv found - skipping LLM columns")
 
 print(f"\nMerged shape: {df_merged.shape}")
 print(f"\nFinal columns: {df_merged.columns.tolist()}")
 
 # Save the merged file
-output_path = os.path.join(data_dir, "merged_annotations.csv")
+output_path = os.path.join(data_dir, "final_merged.csv")
 df_merged.to_csv(output_path, index=False)
 print(f"\nSaved merged file to: {output_path}")
 
